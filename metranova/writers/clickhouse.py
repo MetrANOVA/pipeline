@@ -81,6 +81,10 @@ class ClickHouseBatcher:
         for materialized_view in self.processor.get_materialized_views():
             self.create_materialized_view(materialized_view)
 
+        # create regular views after their source tables and materialized views
+        for view in self.processor.get_views():
+            self.create_view(view)
+
         self.processor.set_clickhouse_client(self.client)
 
     def create_table(self, table_name):
@@ -96,6 +100,27 @@ class ClickHouseBatcher:
             logger.info(f"Table {table_name} is ready")
         except Exception as e:
             logger.error(f"Failed to create table {table_name}: {e}")
+            raise
+        # Create a Distributed companion table if enabled (cluster only)
+        self.create_distributed_table(self.processor, table_name)
+
+    def create_distributed_table(self, table_obj, table_name):
+        """Create a Distributed companion table for table_name if enabled and a cluster is configured.
+
+        table_obj is the processor or materialized view that owns the local table - it provides
+        the distributed_enabled() check and create_distributed_table_command() builder.
+        """
+        if not getattr(table_obj, "distributed_enabled", None) or not table_obj.distributed_enabled():
+            return
+        create_dist_cmd = table_obj.create_distributed_table_command(table_name=table_name)
+        if create_dist_cmd is None:
+            return
+        try:
+            self.logger.debug(f"Creating distributed table with command: {create_dist_cmd}")
+            self.client.command(create_dist_cmd)
+            logger.info(f"Distributed table for {table_name} is ready")
+        except Exception as e:
+            logger.error(f"Failed to create distributed table for {table_name}: {e}")
             raise
 
     def create_dictionary(self, ch_dictionary):
@@ -140,6 +165,8 @@ class ClickHouseBatcher:
                 f"Failed to create materialized view target table {materialized_view.table}: {e}"
             )
             raise
+        # Create a Distributed companion for the MV target table if enabled (cluster only)
+        self.create_distributed_table(materialized_view, materialized_view.table)
         # Create materialized view
         try:
             self.logger.debug(
@@ -151,6 +178,20 @@ class ClickHouseBatcher:
             logger.error(
                 f"Failed to create materialized view {materialized_view.mv_name}: {e}"
             )
+            raise
+
+    def create_view(self, view):
+        """Create a regular ClickHouse view if it doesn't exist"""
+        create_view_cmd = view.create_view_command()
+        if create_view_cmd is None:
+            logger.info("No create_view_cmd defined, skipping view creation")
+            return
+        try:
+            self.logger.debug(f"Creating view with command: {create_view_cmd}")
+            self.client.command(create_view_cmd)
+            logger.info(f"View {view.view_name} is ready")
+        except Exception as e:
+            logger.error(f"Failed to create view {view.view_name}: {e}")
             raise
 
     def start_flush_timer(self):
