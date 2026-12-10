@@ -126,15 +126,10 @@ class TestScienceRegistryProcessor(unittest.TestCase):
         self.assertEqual(record["project_name"], "Test Project")
         self.assertEqual(record["contact_email"], "test@example.com")
         
-        # Verify IP subnet processing. ip_subnet is stored as Array(Tuple(IPv6,
-        # UInt8)): IPv4 addresses get mapped into that 128-bit space as
-        # ::ffff:a.b.c.d (a fixed 96-bit prefix), so IPv4 CIDR lengths are
-        # offset by 96 to stay correct once embedded there (24 -> 120); a bare
-        # IPv4 host address becomes a full-length /128, same as IPv6. Native
-        # IPv6 CIDR lengths (e.g. the /64 below) are untouched.
+        # Verify IP subnet processing
         expected_subnets = [
-            ("192.168.1.0", 120),
-            ("10.0.0.1", 128),  # IPv4 default
+            ("192.168.1.0", 24),
+            ("10.0.0.1", 32),  # IPv4 default
             ("2001:db8::1", 64)
         ]
         self.assertEqual(record["ip_subnet"], expected_subnets)
@@ -170,8 +165,7 @@ class TestScienceRegistryProcessor(unittest.TestCase):
         self.assertIn("Org 2", org_names)
     
     def test_build_message_ipv4_default_prefix(self):
-        """Test that IPv4 addresses without CIDR get a full-length /128 prefix
-        (since ip_subnet stores them as IPv4-mapped IPv6, ::ffff:a.b.c.d)."""
+        """Test that IPv4 addresses without CIDR get /32 prefix."""
         processor = ScienceRegistryProcessor(self.mock_pipeline)
 
         input_data = {
@@ -186,7 +180,7 @@ class TestScienceRegistryProcessor(unittest.TestCase):
         result = processor.build_message(input_data, {})
         record = result[0]
 
-        self.assertEqual(record["ip_subnet"], [("192.168.1.1", 128)])
+        self.assertEqual(record["ip_subnet"], [("192.168.1.1", 32)])
     
     def test_build_message_ipv6_default_prefix(self):
         """Test that IPv6 addresses without CIDR get /128 prefix."""
@@ -227,7 +221,7 @@ class TestScienceRegistryProcessor(unittest.TestCase):
             mock_warning.assert_called_with("Invalid IP address format: invalid.ip.address")
             
             # Should only include valid IP
-            self.assertEqual(record["ip_subnet"], [("192.168.1.1", 128)])
+            self.assertEqual(record["ip_subnet"], [("192.168.1.1", 32)])
     
     def test_build_message_unknown_last_updated(self):
         """Test handling of unknown last_updated date."""
@@ -405,9 +399,9 @@ class TestScienceRegistryProcessor(unittest.TestCase):
         record = result[0]
         
         expected_subnets = [
-            ("192.168.1.0", 120),  # IPv4 /24 -> /120 (96-bit ::ffff: offset)
-            ("10.0.0.1", 128),
-            ("2001:db8::", 32),    # native IPv6, no offset
+            ("192.168.1.0", 24),
+            ("10.0.0.1", 32),
+            ("2001:db8::", 32),
             ("fe80::1", 128),
             ("::1", 128)
         ]
@@ -546,6 +540,16 @@ class TestSciregPrefixMaterializedView(unittest.TestCase):
         self.assertIn('ARRAY JOIN ip_subnet AS ip_subnet_entry', mv.mv_select_query)
         self.assertIn('FROM meta_ip_scireg', mv.mv_select_query)
         self.assertIn('AS prefix', mv.mv_select_query)
+
+    def test_mv_select_query_offsets_ipv4_prefix_for_ip_trie(self):
+        # ip_subnet holds real prefix lengths; the IP_TRIE() dictionary needs
+        # IPv4-mapped (::ffff:) prefixes offset by 96, applied only in the view
+        mv = SciregPrefixMaterializedView(source_table_name='meta_ip_scireg')
+
+        self.assertIn(
+            "ip_subnet_entry.2 + if(startsWith(IPv6NumToString(ip_subnet_entry.1), '::ffff:'), 96, 0)",
+            mv.mv_select_query,
+        )
 
     def test_create_table_command(self):
         mv = SciregPrefixMaterializedView(source_table_name='meta_ip_scireg')
