@@ -98,9 +98,9 @@ class TestCommunityRegistryProcessor(unittest.TestCase):
             record = result[0]
 
             mock_warning.assert_called_with("Missing prefix length (no '/'): 198.189.140.1")
-            # ip_subnet stores IPv4 as ::ffff:a.b.c.d (a 96-bit offset), so a
-            # /24 IPv4 CIDR becomes /120 once embedded there.
-            self.assertEqual(record["ip_subnet"], [("198.189.140.0", 120)])
+            # ip_subnet stores the real prefix length; the +96 IPv4 offset the
+            # IP_TRIE() dictionary needs is applied in the materialized view.
+            self.assertEqual(record["ip_subnet"], [("198.189.140.0", 24)])
 
     def test_build_message_deidentified_address_added_ipv4(self):
         """A /24-or-narrower IPv4 subnet should also add the .1 de-identified host address."""
@@ -117,11 +117,10 @@ class TestCommunityRegistryProcessor(unittest.TestCase):
         result = processor.build_message(input_data, {})
         record = result[0]
 
-        # /25 -> /121 (96-bit offset); the de-identified host is always a
-        # full-length /128 once embedded in the IPv6 storage column.
+        # the de-identified host is stored as a /32
         self.assertEqual(record["ip_subnet"], [
-            ("198.189.140.0", 121),
-            ("198.189.140.1", 128),
+            ("198.189.140.0", 25),
+            ("198.189.140.1", 32),
         ])
 
     def test_build_message_deidentified_address_added_ipv6(self):
@@ -159,8 +158,7 @@ class TestCommunityRegistryProcessor(unittest.TestCase):
         result = processor.build_message(input_data, {})
         record = result[0]
 
-        # /16 -> /112 (96-bit offset for IPv4-mapped storage)
-        self.assertEqual(record["ip_subnet"], [("130.157.0.0", 112)])
+        self.assertEqual(record["ip_subnet"], [("130.157.0.0", 16)])
 
     def test_build_message_dedup_shared_deidentified_address(self):
         """Multiple narrow subnets sharing an enclosing /24 shouldn't duplicate the de-identified address."""
@@ -178,9 +176,9 @@ class TestCommunityRegistryProcessor(unittest.TestCase):
         record = result[0]
 
         self.assertEqual(record["ip_subnet"], [
-            ("198.189.140.0", 121),
-            ("198.189.140.1", 128),
-            ("198.189.140.128", 121),
+            ("198.189.140.0", 25),
+            ("198.189.140.1", 32),
+            ("198.189.140.128", 25),
         ])
 
     def test_build_message_invalid_asn(self):
@@ -408,6 +406,16 @@ class TestCommunityPrefixMaterializedView(unittest.TestCase):
         self.assertIn('ARRAY JOIN ip_subnet AS ip_subnet_entry', mv.mv_select_query)
         self.assertIn('FROM meta_ip_community', mv.mv_select_query)
         self.assertIn('AS prefix', mv.mv_select_query)
+
+    def test_mv_select_query_offsets_ipv4_prefix_for_ip_trie(self):
+        # ip_subnet holds real prefix lengths; the IP_TRIE() dictionary needs
+        # IPv4-mapped (::ffff:) prefixes offset by 96, applied only in the view
+        mv = CommunityPrefixMaterializedView(source_table_name='meta_ip_community')
+
+        self.assertIn(
+            "ip_subnet_entry.2 + if(startsWith(IPv6NumToString(ip_subnet_entry.1), '::ffff:'), 96, 0)",
+            mv.mv_select_query,
+        )
 
     def test_create_table_command(self):
         mv = CommunityPrefixMaterializedView(source_table_name='meta_ip_community')
