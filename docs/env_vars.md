@@ -240,6 +240,12 @@ Dictionaries provide fast lookup capabilities for metadata enrichment. Each meta
 | `CLICKHOUSE_RANGED_CACHER_KEY_COLUMN` | `protocol` | Fallback key column name (used when `CLICKHOUSE_RANGED_CACHER_KEY_COLUMN` is unset) |
 | `CLICKHOUSE_RANGED_CACHER_ID_COLUMN` | `id` | Fallback value column name (used when `CLICKHOUSE_RANGED_CACHER_VAL_COLUMN` is unset) |
 
+## Dynamic Metadata Cacher Settings
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DYNAMIC_METADATA_CACHER_REFRESH_INTERVAL` | `600` | Seconds between reloads of metadata links (`metranova.metadata_link`) and linked `meta_*` records used by the dynamic pipeline. `0` disables periodic refresh |
+
 ## Kafka Consumer Settings
 
 ### Connection

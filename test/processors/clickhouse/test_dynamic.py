@@ -17,6 +17,8 @@ from metranova.processors.clickhouse.dynamic import (
     DynamicProcessor,
 )
 from metranova.transformer import Transformer, TransformerColumn
+from metranova.cachers.base import NoOpCacher
+from metranova.cachers.dynamic_metadata import MetadataLink
 
 
 def _make_rdef(slug, data_fields):
@@ -148,6 +150,24 @@ class TestMetranovaSyncApi(unittest.TestCase):
         result = api.get_data_types()
         self.assertEqual(len(result), 2)
         self.assertEqual({r._slug for r in result}, {"interface", "cpu"})
+
+    def test_get_data_types_keeps_latest_version_per_slug(self):
+        same_second = datetime.datetime(2026, 1, 1, 0, 0, 0)
+        rows = [
+            {"slug": "flow", "ref": "def_flow__v3", "updated_at": same_second,
+             "data_fields": [{"field_name": "a", "nullable": False},
+                             {"field_name": "src_ref", "nullable": True},
+                             {"field_name": "dst_ref", "nullable": True}]},
+            {"slug": "flow", "ref": "def_flow__v1", "updated_at": same_second - datetime.timedelta(minutes=5),
+             "data_fields": [{"field_name": "a", "nullable": False}]},
+            {"slug": "flow", "ref": "def_flow__v2", "updated_at": same_second,
+             "data_fields": [{"field_name": "a", "nullable": False},
+                             {"field_name": "src_ref", "nullable": True}]},
+        ]
+        api = MetranovaSyncApi(_mock_ch_client(definition_rows=rows))
+        result = api.get_data_types()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].columns(), ["a", "src_ref", "dst_ref", "insert_time"])
 
     def test_get_data_types_returns_empty_on_query_exception(self):
         client = MagicMock()
@@ -467,6 +487,80 @@ class TestDynamicProcessor(unittest.TestCase):
         msg = {"name": "interface", "fields": {"ifindex": 1}, "timestamp": 0}
         rows = self.processor.build_message(msg, {})
         self.assertIsNone(rows[0]["vendor_label"])
+
+    # dynamic metadata links
+
+    def _set_link_cacher(self, links, resolved):
+        """resolved maps link id -> (meta id, meta ref) or None"""
+        cacher = MagicMock()
+        cacher.links_for.side_effect = lambda slug: [l for l in links if l.data_slug == slug]
+        cacher.resolve.side_effect = lambda link_id, msg: resolved.get(link_id)
+        self.mock_pipeline.cacher.return_value = cacher
+        return cacher
+
+    def test_build_message_populates_columns_for_two_links_from_same_meta_type(self):
+        self.processor.resource_definitions = {"data_interface": _make_rdef(
+            "interface",
+            [("ifindex", False), ("dev_id", True), ("dev_ref", True), ("peer_ref", True)],
+        )}
+        links = [
+            MetadataLink("l1", "device", "interface", (("dev", "eq", "name"),), "dev_id", "dev_ref", True),
+            MetadataLink("l2", "device", "interface", (("peer", "eq", "name"),), "peer_id", "peer_ref", True),
+        ]
+        self._set_link_cacher(links, {"l1": ("d1", "d1__v1"), "l2": ("d2", "d2__v3")})
+        msg = {"name": "interface", "fields": {"ifindex": 1}, "timestamp": 0}
+        row = self.processor.build_message(msg, {})[0]
+        self.mock_pipeline.cacher.assert_called_with("dynamic_metadata")
+        self.assertEqual(row["dev_id"], "d1")
+        self.assertEqual(row["dev_ref"], "d1__v1")
+        self.assertEqual(row["peer_ref"], "d2__v3")
+        self.assertEqual(msg["fields"]["peer_id"], "d2")
+
+    def test_build_message_sets_none_when_link_unmatched(self):
+        self.processor.resource_definitions = {"data_interface": _make_rdef(
+            "interface", [("ifindex", False), ("dev_id", True), ("dev_ref", True)],
+        )}
+        links = [MetadataLink("l1", "device", "interface", (("dev", "eq", "name"),), "dev_id", "dev_ref", True)]
+        self._set_link_cacher(links, {"l1": None})
+        msg = {"name": "interface", "fields": {"ifindex": 1, "dev_id": "stale"}, "timestamp": 0}
+        row = self.processor.build_message(msg, {})[0]
+        self.assertIsNone(row["dev_id"])
+        self.assertIsNone(row["dev_ref"])
+
+    def test_build_message_leaves_existing_id_column_when_not_created_by_link(self):
+        self.processor.resource_definitions = {"data_interface": _make_rdef(
+            "interface", [("ifindex", False), ("dev_ref", True)],
+        )}
+        links = [MetadataLink("l1", "device", "interface", (("ifindex", "eq", "id"),), "ifindex", "dev_ref", False)]
+        self._set_link_cacher(links, {"l1": ("other", "other__v1")})
+        msg = {"name": "interface", "fields": {"ifindex": 7}, "timestamp": 0}
+        row = self.processor.build_message(msg, {})[0]
+        self.assertEqual(row["ifindex"], 7)
+        self.assertEqual(row["dev_ref"], "other__v1")
+
+    def test_build_message_runs_links_after_transformers(self):
+        self.processor.resource_definitions = {"data_interface": _make_rdef(
+            "interface", [("ifindex", False), ("vendor_label", True), ("dev_ref", True)],
+        )}
+        column = TransformerColumn(
+            id="c1", match_value="vendor-a", target_column="vendor_label",
+            operation="static", config={"value": "X"},
+        )
+        self.processor.transformers = {"t1": Transformer(
+            id="t1", name="t", match_field="vendor", definition_ref="def-1", columns=[column],
+        )}
+        links = [MetadataLink("l1", "device", "interface", (("vendor_label", "eq", "name"),), "dev_id", "dev_ref", False)]
+        cacher = self._set_link_cacher(links, {"l1": ("d1", "d1__v1")})
+        msg = {"name": "interface", "fields": {"ifindex": 1}, "tags": {"vendor": "vendor-a"}, "timestamp": 0}
+        self.processor.build_message(msg, {})
+        self.assertEqual(cacher.resolve.call_args.args[1]["fields"]["vendor_label"], "X")
+
+    def test_build_message_with_noop_cacher_skips_links(self):
+        self.mock_pipeline.cacher.return_value = NoOpCacher()
+        msg = {"name": "interface", "fields": {"ifindex": 7, "speed": 10}, "timestamp": 0}
+        rows = self.processor.build_message(msg, {})
+        self.assertEqual(rows[0]["ifindex"], 7)
+        self.assertEqual(msg["fields"], {"ifindex": 7, "speed": 10})
 
     # column_names
 

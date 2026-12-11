@@ -2,6 +2,7 @@ import datetime
 import json
 import logging
 import os
+import re
 
 from metranova.processors.clickhouse.base import (
     BaseClickHouseMaterializedViewMixin,
@@ -27,6 +28,10 @@ class ResourceDefinition:
         logger.info(
             f"Initialized ResourceDefinition for {self._slug} with required fields {self._required_field_names}."
         )
+
+    @property
+    def slug(self) -> str:
+        return self._slug
 
     @property
     def table_name(self) -> str:
@@ -57,6 +62,17 @@ class ResourceDefinition:
         return [row]
 
 
+def _definition_version_key(rdef: dict) -> tuple:
+    """Order definition versions by updated_at, then by the ref's __vN suffix.
+
+    updated_at has second resolution, so versions written in the same second
+    (e.g. consecutive metadata links) are disambiguated by version number.
+    """
+    match = re.search(r"__v(\d+)$", rdef.get("ref") or "")
+    version = int(match.group(1)) if match else 0
+    return (rdef.get("updated_at") or datetime.datetime.min, version)
+
+
 class MetranovaSyncApi:
     """Class for interacting with Metranova Sync API"""
 
@@ -69,7 +85,14 @@ class MetranovaSyncApi:
             result = self.client.query(f"""
                 SELECT * FROM metranova.definition WHERE notEmpty(data_fields)
             """)
-            return [ResourceDefinition(rdef) for rdef in result.named_results()]
+            latest: dict[str, dict] = {}
+            for rdef in result.named_results():
+                current = latest.get(rdef["slug"])
+                if current is None or _definition_version_key(
+                    rdef
+                ) > _definition_version_key(current):
+                    latest[rdef["slug"]] = rdef
+            return [ResourceDefinition(rdef) for rdef in latest.values()]
         except Exception as e:
             logger.exception(f"Error retrieving all resource types: {e}")
             return []
@@ -194,6 +217,8 @@ class DynamicProcessor(object):
                 if column.match_value == match_val:
                     column.apply(msg)
 
+        self._apply_metadata_links(msg, rdef)
+
         logger.info(f"Built message: {msg} with metadata: {src_metadata}")
         return rdef.to_rows(msg, src_metadata)
 
@@ -239,6 +264,21 @@ class DynamicProcessor(object):
         return value
 
     # These are helper methods
+
+    def _apply_metadata_links(self, msg: dict, rdef: ResourceDefinition) -> None:
+        """Populate ref_name (and id_name when the link created it) columns from linked metadata"""
+        cacher = self.pipeline.cacher("dynamic_metadata")
+        if not hasattr(cacher, "links_for"):
+            return
+        for link in cacher.links_for(rdef.slug):
+            resolved = cacher.resolve(link.id, msg)
+            meta_id, meta_ref = resolved if resolved else (None, None)
+            fields = msg.get("fields")
+            if fields is None:
+                fields = msg["fields"] = {}
+            fields[link.ref_name] = meta_ref or None
+            if link.id_column_created:
+                fields[link.id_name] = meta_id or None
 
     def _find_resource_definition(self, value: dict) -> ResourceDefinition | None:
         # NOTE: We reload resource definitions every minute. This is kinda hacky and

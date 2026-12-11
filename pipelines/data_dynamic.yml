@@ -1,6 +1,10 @@
 consumers:
   - type: metranova.consumers.kafka.KafkaConsumer
 
+cachers:
+  - type: metranova.cachers.dynamic_metadata.DynamicMetadataCacher
+    name: dynamic_metadata
+
 writers:
   - type: metranova.writers.clickhouse.ClickHouseWriter
     processors:
