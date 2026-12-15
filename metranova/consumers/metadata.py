@@ -496,6 +496,14 @@ class CAIDAOrgASConsumer(TimedIntervalConsumer):
 
 class IPGeolocationCSVConsumer(TimedIntervalConsumer):
     """Consumer to load geolocation data from a series of CSV files and store in ClickHouse meta_ip table"""
+
+    # Geo fields an ASN range takes from the City block that contains it
+    # (see _process_remaining_asn_ranges)
+    INHERITED_GEO_FIELDS = (
+        'city_name', 'continent_name', 'country_name', 'country_code',
+        'country_sub_name', 'country_sub_code', 'latitude', 'longitude',
+    )
+
     def __init__(self, pipeline):
         super().__init__(pipeline)
         # Initial values
@@ -775,11 +783,16 @@ class IPGeolocationCSVConsumer(TimedIntervalConsumer):
 
     def _process_ip_block_files(self, ip_to_asn_trie, location_code_map, custom_ip_data):
         """Process IP block files and emit IP objects to pipeline.
-        Returns tuple of (custom_ip_data, processed_networks_set)
+        Returns tuple of (custom_ip_data, processed_networks).
+
+        processed_networks maps every City-block network to that block's geo
+        fields (a tuple in INHERITED_GEO_FIELDS order), so
+        _process_remaining_asn_ranges() can give an ASN range the geo fields of
+        the City block that contains it.
         """
         # CSV Column names: network,geoname_id,registered_country_geoname_id,represented_country_geoname_id,is_anonymous_proxy,is_satellite_provider,postal_code,latitude,longitude,accuracy_radius,is_anycast
-        processed_networks = set()  # Track networks processed from City blocks
-        
+        processed_networks = {}  # City-block network -> geo fields tuple
+
         for ip_block_file in self.ip_block_files:
             try:
                 with open(ip_block_file, 'r') as f:
@@ -787,7 +800,10 @@ class IPGeolocationCSVConsumer(TimedIntervalConsumer):
                     for row in reader:
                         ip_obj, custom_ip_data = self._build_ip_object(row, ip_to_asn_trie, location_code_map, custom_ip_data)
                         if ip_obj:
-                            processed_networks.add(ip_obj['id'])  # Track this network
+                            # Track this network and its geo fields
+                            processed_networks[ip_obj['id']] = tuple(
+                                ip_obj.get(field, None) for field in self.INHERITED_GEO_FIELDS
+                            )
                             # Process the record - do this here to avoid memory issues with large files
                             # TODO: Possibly speed up imports by batching records instead of one at a time
                             self.pipeline.process_message({'table': self.table, 'data': [ip_obj]})
@@ -795,16 +811,42 @@ class IPGeolocationCSVConsumer(TimedIntervalConsumer):
                 self.logger.error(f"IP Block file not found: {ip_block_file}. Error: {e}")
             except Exception as e:
                 self.logger.error(f"Error processing IP Block file {ip_block_file}: {e}")
-        
+
         return custom_ip_data, processed_networks
 
+    def _build_city_block_tries(self, processed_networks):
+        """Build pytricia tries of City-block networks for containment lookups.
+
+        IPv4 and IPv6 go in separate tries: in one PyTricia(128), an IPv4
+        prefix would match IPv6 networks that start with the same bits.
+        """
+        v4_trie = pytricia.PyTricia(32)
+        v6_trie = pytricia.PyTricia(128)
+        for network in processed_networks:
+            try:
+                (v6_trie if ':' in network else v4_trie)[network] = network
+            except (ValueError, KeyError) as e:
+                self.logger.warning(f"Skipping invalid City block network {network}: {e}")
+        return v4_trie, v6_trie
+
     def _process_remaining_asn_ranges(self, processed_networks, location_code_map, custom_ip_data):
-        """Process ASN ranges that don't have corresponding City blocks.
-        Only adds ASN ranges whose network ID is not already in processed_networks.
-        This ensures ASN-only ranges don't overwrite City blocks with better data.
+        """Emit the ASN ranges that the City-block rows don't already cover.
+
+        MaxMind's City and ASN files split address space along different
+        boundaries, and meta_ip lookups are longest-prefix matches that return
+        one whole row:
+
+        - ASN range identical to a City block: skipped (that row already has the ASN).
+        - ASN range narrower than the City block that contains it (e.g.
+          128.182.64.0/18, AS1207, inside 128.182.0.0/16): emitted with the ASN
+          plus that City block's geo fields. It is the most specific row for its
+          addresses, so without them country and city came back blank.
+        - ASN range with no containing City block: emitted with the ASN only.
         """
         asn_only_count = 0
-        
+        inherited_count = 0
+        v4_city_trie, v6_city_trie = self._build_city_block_tries(processed_networks)
+
         for asn_file in self.asn_files:
             try:
                 with open(asn_file, 'r') as f:
@@ -812,39 +854,51 @@ class IPGeolocationCSVConsumer(TimedIntervalConsumer):
                     for row in reader:
                         network = row.get('network', None)
                         asn = row.get('autonomous_system_number', None)
-                        
+
                         if not network or asn is None:
                             continue
-                        
+
                         # Skip if this network was already processed from City blocks
                         if network in processed_networks:
                             continue
-                        
-                        # Build IP object with ASN data only
+
+                        # Build IP object with ASN data
                         ip_obj = {'id': network}
                         ip_subnet_tuple = self.ip_subnet_to_tuple(network)
                         ip_obj['ip_subnet'] = [ip_subnet_tuple]
                         ip_obj['as_id'] = int(asn)
-                        
-                        # Try to lookup location data (most ASN-only ranges won't have this)
-                        # Note: ASN files don't have geoname_id, so this will typically be empty
-                        # but included for consistency with the data model
-                        
+
+                        # Take geo fields from the City block containing this range, if any
+                        city_trie = v6_city_trie if ':' in network else v4_city_trie
+                        try:
+                            geo = processed_networks.get(city_trie.get(network))
+                        except (ValueError, KeyError, TypeError):
+                            geo = None
+                        if geo is not None:
+                            for field, field_value in zip(self.INHERITED_GEO_FIELDS, geo):
+                                if field_value is not None:
+                                    ip_obj[field] = field_value
+                            inherited_count += 1
+                        else:
+                            asn_only_count += 1
+
                         # Merge with any custom data
                         if custom_ip_data.get(network, None):
                             ip_obj.update(custom_ip_data[network])
                             del custom_ip_data[network]
-                        
+
                         # Process the record
                         self.pipeline.process_message({'table': self.table, 'data': [ip_obj]})
-                        asn_only_count += 1
-                        
+
             except FileNotFoundError as e:
                 self.logger.error(f"ASN Block file not found: {asn_file}. Error: {e}")
             except Exception as e:
                 self.logger.error(f"Error processing ASN Block file {asn_file}: {e}")
-        
-        self.logger.info(f"Added {asn_only_count} ASN-only IP ranges not present in City blocks")
+
+        self.logger.info(
+            f"Added {asn_only_count} ASN-only IP ranges not present in City blocks, "
+            f"and {inherited_count} ASN ranges with geo fields from their containing City block"
+        )
         return custom_ip_data
 
     def consume_messages(self):
@@ -866,9 +920,9 @@ class IPGeolocationCSVConsumer(TimedIntervalConsumer):
         # Process IP block files (City blocks with geo data, enriched with ASN)
         remaining_custom_data, processed_networks = self._process_ip_block_files(ip_to_asn_trie, location_code_map, custom_ip_data)
         
-        # Process ASN ranges not covered by City blocks
-        # This adds ranges like 169.228.0.0/17 and AS 8517 IPv6 ranges that don't have geo data
-        # but don't overwrite or duplicate City block entries
+        # Process ASN ranges not covered by City blocks: ranges with no City data
+        # (e.g. 169.228.0.0/17) get the ASN only; ranges narrower than their City
+        # block also get that City block's geo fields
         remaining_custom_data = self._process_remaining_asn_ranges(processed_networks, location_code_map, remaining_custom_data)
         
         # Process any remaining custom IP records that were not in either file

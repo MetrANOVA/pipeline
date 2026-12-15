@@ -895,7 +895,7 @@ class TestIPGeolocationCSVConsumer(unittest.TestCase):
         result = self.consumer._load_asn_data()
         
         # Verify PyTricia was initialized correctly
-        mock_pytricia.assert_called_once_with(128)
+        mock_pytricia.assert_any_call(128)  # ASN trie
         self.assertEqual(result, mock_trie)
         
         # Verify that data was added to trie
@@ -1195,7 +1195,7 @@ class TestIPGeolocationCSVConsumer(unittest.TestCase):
         
         mock_error.assert_called_once()
         self.assertEqual(remaining_custom, {})
-        self.assertEqual(processed_networks, set())
+        self.assertEqual(processed_networks, {})
 
     @patch('builtins.open', new_callable=mock_open)
     def test_process_ip_block_files_empty_network_skip(self, mock_file):
@@ -1302,7 +1302,7 @@ class TestIPGeolocationCSVConsumer(unittest.TestCase):
                     self.consumer.consume_messages()
         
         # Verify PyTricia was initialized and populated
-        mock_pytricia.assert_called_once_with(128)
+        mock_pytricia.assert_any_call(128)  # ASN trie
         # Verify that the trie was accessed correctly (through __setitem__)
         self.assertEqual(len(mock_trie.__setitem__.call_args_list), 4)  # 2 files × 2 rows each
 
@@ -1364,7 +1364,7 @@ class TestIPGeolocationCSVConsumer(unittest.TestCase):
         
         # Mock PyTricia and location mapping
         with patch('pytricia.PyTricia') as mock_pytricia:
-            mock_trie = Mock()
+            mock_trie = MagicMock()
             mock_trie.get.return_value = 65001  # Mock ASN lookup
             mock_pytricia.return_value = mock_trie
             
@@ -1458,7 +1458,7 @@ class TestIPGeolocationCSVConsumer(unittest.TestCase):
         self.assertTrue(self.mock_pipeline.process_message.called)
         
         # Verify PyTricia operations
-        mock_pytricia.assert_called_once_with(128)
+        mock_pytricia.assert_any_call(128)  # ASN trie
 
     def test_consumer_without_custom_file(self):
         """Test consumer initialization without custom IP file."""
@@ -1472,7 +1472,7 @@ class TestIPGeolocationCSVConsumer(unittest.TestCase):
     @patch('pytricia.PyTricia')
     def test_consume_messages_empty_network_skip(self, mock_pytricia, mock_file):
         """Test that rows with empty network values are skipped."""
-        mock_trie = Mock()
+        mock_trie = MagicMock()
         mock_pytricia.return_value = mock_trie
         
         # IP block data with empty network
@@ -1502,7 +1502,7 @@ class TestIPGeolocationCSVConsumer(unittest.TestCase):
     @patch('pytricia.PyTricia')
     def test_ip_subnet_conversion_in_consume_messages(self, mock_pytricia, mock_file):
         """Test that IP subnet conversion works correctly during consume_messages."""
-        mock_trie = Mock()
+        mock_trie = MagicMock()
         mock_trie.get.return_value = None  # No ASN found
         mock_pytricia.return_value = mock_trie
         
@@ -2227,3 +2227,84 @@ class TestCAIDAOrgASConsumerURLFunctionality(unittest.TestCase):
 if __name__ == '__main__':
     # Run tests with verbose output
     unittest.main(verbosity=2)
+
+class TestIPGeolocationCSVConsumerBlankCountry(unittest.TestCase):
+    """End-to-end check (real pytricia, real CSV files) that ASN ranges narrower
+    than their City block get that block's geo fields instead of blank ones."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        asn_csv = (
+            "network,autonomous_system_number,autonomous_system_organization\n"
+            "128.182.0.0/16,9,Broad AS\n"            # identical to a City block
+            "128.182.64.0/18,1207,Narrow AS\n"       # narrower than its City block
+            "169.228.0.0/17,7377,No City AS\n"       # no City block at all
+            "32.1.0.0/18,7018,IPv4 that looks like 2001::/18\n"
+        )
+        location_csv = (
+            "geoname_id,locale_code,continent_code,continent_name,country_iso_code,country_name,"
+            "subdivision_1_iso_code,subdivision_1_name,subdivision_2_iso_code,subdivision_2_name,"
+            "city_name,metro_code,time_zone,is_in_european_union\n"
+            "100,en,NA,North America,US,United States,PA,Pennsylvania,,,Pittsburgh,,America/New_York,0\n"
+            "200,en,EU,Europe,DE,Germany,,,,,Berlin,,Europe/Berlin,1\n"
+        )
+        blocks_csv = (
+            "network,geoname_id,registered_country_geoname_id,represented_country_geoname_id,"
+            "is_anonymous_proxy,is_satellite_provider,postal_code,latitude,longitude,accuracy_radius,is_anycast\n"
+            "128.182.0.0/16,100,100,,0,0,,40.44,-79.99,100,0\n"
+            "2001::/16,200,200,,0,0,,52.52,13.40,100,0\n"
+        )
+        paths = {}
+        for name, content in (('asn', asn_csv), ('loc', location_csv), ('blocks', blocks_csv)):
+            paths[name] = os.path.join(self.tmpdir, f'{name}.csv')
+            with open(paths[name], 'w') as f:
+                f.write(content)
+        self.env_patcher = patch.dict(os.environ, {
+            'IP_GEO_CSV_CONSUMER_ASN_FILES': paths['asn'],
+            'IP_GEO_CSV_CONSUMER_LOCATION_FILES': paths['loc'],
+            'IP_GEO_CSV_CONSUMER_IP_BLOCK_FILES': paths['blocks'],
+            'IP_GEO_CSV_CONSUMER_CUSTOM_IP_FILE': '',
+            'IP_GEO_CSV_CONSUMER_USE_MAXMIND_DOWNLOAD': 'false',
+        })
+        self.env_patcher.start()
+        self.pipeline = Mock()
+        self.consumer = IPGeolocationCSVConsumer(self.pipeline)
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _rows(self):
+        self.consumer.consume_messages()
+        rows = {}
+        for call in self.pipeline.process_message.call_args_list:
+            for row in call[0][0]['data']:
+                rows[row['id']] = row
+        return rows
+
+    def test_narrower_asn_range_gets_city_geo_fields(self):
+        rows = self._rows()
+        narrow = rows['128.182.64.0/18']
+        self.assertEqual(narrow['as_id'], 1207)
+        self.assertEqual(narrow['country_code'], 'US')
+        self.assertEqual(narrow['country_name'], 'United States')
+        self.assertEqual(narrow['city_name'], 'Pittsburgh')
+
+    def test_identical_asn_range_not_duplicated(self):
+        ids = [row['id'] for call in self._consume_calls() for row in call]
+        self.assertEqual(ids.count('128.182.0.0/16'), 1)
+
+    def test_asn_range_without_city_block_has_no_geo(self):
+        row = self._rows()['169.228.0.0/17']
+        self.assertEqual(row['as_id'], 7377)
+        self.assertNotIn('country_code', row)
+
+    def test_ipv4_range_does_not_take_ipv6_geo(self):
+        row = self._rows()['32.1.0.0/18']
+        self.assertEqual(row['as_id'], 7018)
+        self.assertNotIn('country_code', row)
+
+    def _consume_calls(self):
+        self.consumer.consume_messages()
+        return [call[0][0]['data'] for call in self.pipeline.process_message.call_args_list]
