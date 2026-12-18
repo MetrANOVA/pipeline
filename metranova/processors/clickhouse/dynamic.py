@@ -360,6 +360,10 @@ class DynamicProcessor(object):
         """
         return []
 
+    def get_views(self) -> list:
+        """No regular views; tables are created dynamically via the API."""
+        return []
+
     def get_table_names(self) -> list:
         """Used to declare table names to be created on ClickHouse side
 
